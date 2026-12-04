@@ -7,12 +7,28 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from starlette.datastructures import UploadFile
 
+from ats import gemini
 from backend import ai, main, samples
 from backend.main import AnalyzeRequest, JobFields, JobRequest, MatrixRequest, ScoreRequest
 from backend.scoring import compute
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_gemini_client_accepts_timeout_overrides(self):
+        with patch.object(gemini.genai, "Client") as client_constructor:
+            client = gemini.make_client("placeholder", timeout_ms=1234, attempts=1)
+        options = client_constructor.call_args.kwargs["http_options"]
+        self.assertEqual(options.timeout, 1234)
+        self.assertEqual(options.retry_options.attempts, 1)
+        self.assertEqual(client.timeout_ms, 1234)
+
+    def test_status_uses_browser_api_key(self):
+        with patch.object(main, "get_client", return_value=object()) as get_client:
+            result = main.status(x_api_key="test-key", x_model=None)
+        self.assertTrue(result["ai_available"])
+        self.assertTrue(result["browser_key"])
+        get_client.assert_called_once_with("test-key", None)
+
     def test_autofill_preserves_existing_content(self):
         generated = dict(years="不限", education="不限", required="SQL", bonus="Python", jd="分析資料")
         req = JobRequest(fields=JobFields(title="資料分析師", years="3 年以上"), jd="既有 JD")
@@ -133,6 +149,39 @@ class WorkflowTests(unittest.TestCase):
         result = asyncio.run(main.parse_resume(UploadFile(filename="resume.pdf", file=io.BytesIO(pdf))))
         self.assertIn("SQL reporting experience", result["text"])
 
+    def test_resume_parse_keeps_original_text_when_ai_fails(self):
+        text = "李小姐\n工作經歷：負責整理客戶資料並製作每月報表。"
+        upload = UploadFile(filename="resume.txt", file=io.BytesIO(text.encode()))
+        with patch.object(main, "get_client", return_value=object()), \
+                patch.object(ai, "_call", side_effect=ai.AIError("暫時異常")):
+            result = asyncio.run(main.parse_resume(upload, use_ai=True, x_api_key=None, x_model=None))
+        self.assertEqual(result["source"], "rule")
+        self.assertIn(text, result["extracted_text"])
+        self.assertTrue(any("保留可讀取的履歷原文" in warning for warning in result["warnings"]))
+
+    def test_resume_information_does_not_require_phone(self):
+        data = {
+            "candidate_name": "李小姐", "email": "", "address": "", "profile": "",
+            "education": [], "work_experience": ["負責整理客戶資料並製作每月報表。"],
+            "skills": [], "projects": [], "certifications": [], "languages": [],
+            "achievements": [], "other": [],
+        }
+        with patch.object(ai, "_call", return_value=data):
+            result = ai.extract_resume_information(object(), "李小姐\n工作經歷：整理客戶資料")
+        self.assertEqual(result["candidate_name"], "李小姐")
+        self.assertIn("每月報表", result["text"])
+        self.assertNotIn("【電話】", result["text"])
+
+    def test_resume_parse_keeps_original_text_when_ai_fails(self):
+        text = "李小姐\n工作經歷：負責整理客戶資料並製作每月報表。"
+        upload = UploadFile(filename="resume.txt", file=io.BytesIO(text.encode()))
+        with patch.object(main, "get_client", return_value=object()), \
+                patch.object(ai, "_call", side_effect=ai.AIError("暫時異常")):
+            result = asyncio.run(main.parse_resume(upload, use_ai=True, x_api_key=None, x_model=None))
+        self.assertEqual(result["source"], "rule")
+        self.assertIn(text, result["extracted_text"])
+        self.assertTrue(any("保留可讀取的履歷原文" in warning for warning in result["warnings"]))
+
     def test_ai_matrix_keeps_rubric_and_reason(self):
         raw = {"job_title": "分析師", "competencies": [{"name": "SQL", "category": "tools", "type": "hard", "group": "skill",
                "importance": "必備", "keywords": ["SQL"], "description": "用於查詢職缺要求的業務資料"}], "knockouts": []}
@@ -204,6 +253,51 @@ class WorkflowTests(unittest.TestCase):
         result = compute(matrix, {"skill": 100}, analysis)
         self.assertFalse(result["eliminated"])
         self.assertEqual(result["recommendation"], "待人工確認")
+
+    def test_semantically_related_evidence_keeps_partial_score(self):
+        matrix = {"competencies": [{"id": "c", "name": "資料視覺化", "importance": "必備", "group": "skill"}],
+                  "knockouts": []}
+        quote = "我每月將營運報表整理成圖表供主管決策。"
+        response = {"candidate_name": "候選人", "items": [
+            {"id": "c", "score": 1, "evidence": [quote], "reason": "有整理報表並製作圖表的相關經驗，尚未說明視覺化方法。"}
+        ], "knockouts": []}
+        with patch.object(ai, "_call", return_value=response):
+            analysis = ai.score_resume(object(), "", matrix, quote)
+        self.assertEqual(analysis["items"][0]["score"], 1)
+        self.assertEqual(analysis["items"][0]["evidence"], [quote])
+
+    def test_resume_analysis_combines_ai_requests(self):
+        quote = "負責資料分析，提升營收 20%。"
+        matrix = {"competencies": [{"id": "c", "name": "資料分析", "importance": "必備", "group": "skill"}],
+                  "knockouts": []}
+        response = {
+            "candidate_name": "李小姐",
+            "items": [{"id": "c", "score": 1, "evidence": [quote], "reason": "有相關經驗"}],
+            "knockouts": [],
+            "experience_evaluations": [{"index": 0, "level": "green", "reason": "有行動、成果與數據"}],
+        }
+        req = AnalyzeRequest(matrix=matrix, weights={"skill": 40, "experience": 35, "soft": 25},
+                             resume=f"工作經歷\n{quote}")
+        with patch.object(main, "get_client", return_value=object()), \
+                patch.object(ai, "_call", return_value=response) as call:
+            analysis = main.analyze_resume(req, x_api_key=None, x_model=None)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(analysis["sentence_source"], "ai")
+        self.assertEqual(analysis["sentences"][0]["level"], "green")
+
+    def test_resume_analysis_limits_ai_wait_and_falls_back(self):
+        matrix = {"competencies": [{"id": "c", "name": "資料分析", "importance": "必備", "group": "skill"}],
+                  "knockouts": []}
+        req = AnalyzeRequest(matrix=matrix, weights={"skill": 40, "experience": 35, "soft": 25},
+                             resume="負責資料分析。")
+        with patch.object(main, "get_client", return_value=object()) as get_client, \
+                patch.object(ai, "_call", side_effect=ai.AIError("Gemini 超過 60 秒沒有回應")):
+            analysis = main.analyze_resume(req, x_api_key=None, x_model=None)
+        get_client.assert_called_once_with(
+            None, None, timeout_ms=main.RESUME_AI_TIMEOUT_MS, attempts=1
+        )
+        self.assertEqual(analysis["source"], "rule")
+        self.assertIn("Gemini 超過 60 秒", analysis["warning"])
 
 
 if __name__ == "__main__":

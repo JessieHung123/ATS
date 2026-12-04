@@ -46,15 +46,23 @@ function useAI() { return $("#use-ai").checked; }
 
 async function api(path, body, isForm = false) {
   const headers = {};
+  const apiKey = localStorage.getItem("ats-gemini-api-key");
+  if (apiKey) headers["X-API-Key"] = apiKey;
   const model = localStorage.getItem("ats-gemini-model");
   if (model) headers["X-Model"] = model;
   const opts = { method: body ? "POST" : "GET", headers };
   if (body && isForm) opts.body = body;
   else if (body) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   if (path === "/api/job/autofill") opts.signal = AbortSignal.timeout(200000);
+  if (path === "/api/resume/analyze") opts.signal = AbortSignal.timeout(75000);
   let res;
   try { res = await fetch(path, opts); }
   catch (e) {
+    if (path === "/api/resume/analyze") {
+      throw new Error(e.name === "TimeoutError"
+        ? "履歷分析等待超過 75 秒，請稍後重試或關閉「使用 AI」改用規則式評分；履歷內容仍保留。"
+        : "無法連線至 ATS 後端，請確認服務仍在執行；履歷內容仍保留。");
+    }
     if (path !== "/api/job/autofill") throw e;
     throw new Error(e.name === "TimeoutError" ? "AI 填寫等待逾時，請稍後重試；原有內容已保留。" : "無法連線至 ATS 後端，請確認 8765 服務仍在執行；原有內容已保留。");
   }
@@ -99,7 +107,9 @@ async function refreshStatus() {
       sel.value = s.model;
     }
     const pill = $("#ai-status");
-    pill.textContent = aiAvailable ? `此瀏覽器已設定 API Key（${s.model}，尚未驗證）` : "此瀏覽器未設定 API Key：規則式模式";
+    pill.textContent = aiAvailable
+      ? `${s.browser_key ? "此瀏覽器已設定 API Key" : "伺服器已設定 API Key"}（${s.model}，尚未驗證）`
+      : "未設定 API Key：規則式模式";
     pill.className = "pill " + (aiAvailable ? "ai" : "");
     $("#btn-extract").textContent = aiAvailable && useAI() ? "AI 拆解職能" : "拆解職能（規則式）";
   } catch {
@@ -121,7 +131,11 @@ function showTab(id) {
 }
 
 function bindSettings() {
+  $("#api-key-input").value = localStorage.getItem("ats-gemini-api-key") || "";
   $("#save-key").onclick = async () => {
+    const apiKey = $("#api-key-input").value.trim();
+    if (apiKey) localStorage.setItem("ats-gemini-api-key", apiKey);
+    else localStorage.removeItem("ats-gemini-api-key");
     if ($("#model-select").value) localStorage.setItem("ats-gemini-model", $("#model-select").value);
     await refreshStatus();
     $(".settings").open = false;
@@ -612,6 +626,8 @@ function bindModule3() {
       return;
     }
     msg.className = "muted small";
+    let fallbackCount = 0;
+    const notices = [];
     for (const [index, file] of files.entries()) {
       msg.textContent = `AI 整理履歷中（${index + 1}/${files.length}）：${file.name}`;
       const fd = new FormData();
@@ -620,7 +636,7 @@ function bindModule3() {
       try {
         const data = await api("/api/resume/parse", fd, true);
         const text = data.extracted_text?.trim();
-        if (data.source !== "ai" || !text) {
+        if (!text) {
           throw new Error(data.warnings?.join("；") || "AI 未回傳整理後的履歷");
         }
         const fileLabel = file.name.replace(/\.[^.]+$/, "");
@@ -629,7 +645,10 @@ function bindModule3() {
           name: data.candidate_name?.trim() || `未辨識姓名（${fileLabel}）`,
           text,
           fileName: file.name,
+          source: data.source,
         });
+        if (data.source !== "ai") fallbackCount++;
+        if (data.warnings?.length) notices.push(`${file.name}：${data.warnings.join("；")}`);
         save();
         renderUploadedResumes();
       } catch (err) {
@@ -637,8 +656,12 @@ function bindModule3() {
       }
     }
     const completed = files.length - failures.length;
-    msg.textContent = [`AI 已整理 ${completed}/${files.length} 份履歷。`, ...failures].join("\n");
-    msg.className = failures.length ? "warn-box" : "muted small";
+    msg.textContent = [
+      `已載入 ${completed}/${files.length} 份履歷${fallbackCount ? `，${fallbackCount} 份保留原文供人工確認` : "，AI 整理完成"}。`,
+      ...notices,
+      ...failures,
+    ].join("\n");
+    msg.className = failures.length || fallbackCount ? "warn-box" : "muted small";
   };
 
   $("#uploaded-resumes").addEventListener("click", (e) => {
@@ -659,8 +682,6 @@ function bindModule3() {
     await analyzeCandidate(cand);
     state.candidates.push(cand);
     state.activeId = cand.id;
-    $("#r-text").value = "";
-    $("#r-name").value = "";
     $("#analyze-msg").textContent = cand.analysis.warning ? "⚠ " + cand.analysis.warning
       : `完成（${cand.analysis.source === "ai" ? "AI 評分" : "規則式評分"}）`;
     await rescore();
@@ -685,6 +706,56 @@ function bindModule3() {
     }
     const row = e.target.closest("tr[data-cid]");
     if (row) { state.activeId = row.dataset.cid; save(); renderM3(); }
+  });
+
+  $("#detail").addEventListener("click", (e) => {
+    const button = e.target.closest("[data-review-save]");
+    if (!button) return;
+    const candidate = state.candidates.find((item) => item.id === state.activeId);
+    if (!candidate?.analysis) return;
+    const { reviewKind, reviewId } = button.dataset;
+    const results = reviewKind === "knockout" ? candidate.analysis.knockouts : candidate.analysis.items;
+    let result = results.find((item) => item.id === reviewId);
+    if (!result && reviewKind !== "knockout") {
+      result = { id: reviewId, score: 0, evidence: [], reason: "待人工確認" };
+      results.push(result);
+    }
+    if (!result) return;
+    const editor = button.closest(reviewKind === "knockout" ? ".review-editor" : ".score-card");
+    const values = Object.fromEntries([...editor.querySelectorAll("[data-review-field]")]
+      .map((field) => [field.dataset.reviewField, field.value]));
+    if (reviewKind === "knockout") {
+      result.status = values.status;
+      result.evidence = values.evidence.trim();
+      result.reason = values.reason;
+    } else {
+      result.score = Number(values.score);
+      result.evidence = values.evidence.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+      result.reason = values.reason;
+      result.human_reviewed = true;
+    }
+    save();
+    rescore();
+  });
+
+  $("#detail").addEventListener("change", (e) => {
+    const field = e.target.closest("[data-gap-mention]");
+    if (!field) return;
+    const candidate = state.candidates.find((item) => item.id === state.activeId);
+    if (!candidate?.analysis) return;
+    const { reviewKind, reviewId } = field.dataset;
+    const results = reviewKind === "knockout" ? candidate.analysis.knockouts : candidate.analysis.items;
+    let result = results.find((item) => item.id === reviewId);
+    if (!result && reviewKind === "knockout") {
+      result = { id: reviewId, status: "unknown", evidence: "", reason: "待人工確認" };
+      results.push(result);
+    } else if (!result) {
+      result = { id: reviewId, score: 0, evidence: [], reason: "待人工確認" };
+      results.push(result);
+    }
+    result.human_mentioned = field.value === "mentioned";
+    save();
+    renderDetail();
   });
 }
 
@@ -758,8 +829,8 @@ function renderUploadedResumes() {
   const box = $("#uploaded-resumes");
   box.hidden = !state.uploadedResumes.length;
   box.innerHTML = state.uploadedResumes.length
-    ? '<span class="muted small">AI 整理後的履歷：</span>' + state.uploadedResumes
-      .map((resume) => `<button type="button" class="btn small" data-uploaded-resume="${esc(resume.id)}" title="${esc(resume.fileName)}">${esc(resume.name)}</button>`).join("")
+    ? '<span class="muted small">整理後／原文備援履歷：</span>' + state.uploadedResumes
+      .map((resume) => `<button type="button" class="btn small" data-uploaded-resume="${esc(resume.id)}" title="${esc(resume.fileName)}">${esc(resume.name)}${resume.source === "rule" ? "（原文備援）" : ""}</button>`).join("")
     : "";
 }
 
@@ -786,8 +857,21 @@ function renderDetail() {
         <h2 style="margin:0">${esc(c.name)} <span class="pill ${r.eliminated ? "bad" : r.total >= 60 ? "good" : ""}">${esc(r.recommendation)}</span>
           <span class="pill small ${a.source === "ai" ? "ai" : ""}">${a.source === "ai" ? "AI 評分" : "規則式評分"}</span></h2>
         <div class="muted small">Match Score = Σ（大類權重 × 大類得分）${r.penalty ? `，原始 ${r.raw_score.toFixed(1)} − 門檻扣分 ${r.penalty}` : ""}。各大類內職能採等權重平均。</div>
-        <ul class="ko-list">${r.knockouts.map((k) => `<li>${STATUS_TEXT[k.status]}　<b>${esc(k.name)}</b>
-          <span class="muted small">${esc(k.evidence || "")}${k.effect !== "—" ? `｜${esc(k.effect)}` : ""}</span></li>`).join("") || '<li class="muted">無門檻條件</li>'}</ul>
+        <ul class="ko-list">${r.knockouts.map((k) => `<li>
+          <div>${STATUS_TEXT[k.status]}　<b>${esc(k.name)}</b>
+            <span class="muted small">${esc(k.evidence || "")}${k.effect !== "—" ? `｜${esc(k.effect)}` : ""}</span>
+          </div>
+          <details class="review-editor"><summary>編輯「${esc(k.name)}」門檻判定</summary>
+            <label>判定<select data-review-kind="knockout" data-review-id="${esc(k.id)}" data-review-field="status">
+              <option value="met" ${k.status === "met" ? "selected" : ""}>符合</option>
+              <option value="not_met" ${k.status === "not_met" ? "selected" : ""}>不符合</option>
+              <option value="unknown" ${k.status === "unknown" ? "selected" : ""}>待確認</option>
+            </select></label>
+            <label>履歷佐證<textarea rows="2" data-review-kind="knockout" data-review-id="${esc(k.id)}" data-review-field="evidence">${esc(k.evidence || "")}</textarea></label>
+            <label>判斷理由<textarea rows="2" data-review-kind="knockout" data-review-id="${esc(k.id)}" data-review-field="reason">${esc(k.reason || "")}</textarea></label>
+            <button type="button" class="btn small" data-review-save data-review-kind="knockout" data-review-id="${esc(k.id)}">套用人工確認</button>
+          </details>
+        </li>`).join("") || '<li class="muted">無門檻條件</li>'}</ul>
       </div>
     </div></div>`;
 
@@ -815,21 +899,51 @@ function renderDetail() {
       : '<div class="empty">已找到工作經歷區段，但沒有可分析的句子。</div>'}`}
   </div>`;
 
-  const cards = `<div class="card"><h2>職能得分卡</h2><div class="cards">${m.competencies.map((comp) => {
+  const cards = `<div class="card"><h2>職能得分卡</h2>
+    <p class="muted small">逐項確認 AI 建議分數；調整只套用到目前這份履歷，並立即更新匹配度。</p>
+    <div class="cards">${m.competencies.map((comp) => {
     const it = items[comp.id] || { score: 0, evidence: [], reason: "尚未評分（職能是分析後才新增的）" };
     const rubric = (comp.rubric || m.rubric || [])[it.score] || "";
     return `<div class="score-card">
       <div class="head"><b>${esc(comp.name)}</b><span class="dots" aria-label="${it.score} / 3 分">${"●".repeat(it.score)}<span class="off">${"●".repeat(3 - it.score)}</span> ${it.score}/3</span></div>
       <div><span class="tag ${comp.importance === "必備" ? "must" : ""}">${comp.importance}</span> <span class="tag">${GROUPS[comp.group]}</span></div>
       <div class="rubric-hit">${it.score} 分＝${esc(rubric)}</div>
-      ${it.evidence.map((e) => `<blockquote>${esc(e)}</blockquote>`).join("") || '<blockquote class="muted">（履歷中沒有佐證原文）</blockquote>'}
-      <div class="reason">${esc(it.reason)}</div></div>`;
+      <label class="score-review-field">人工確認分數
+        <select data-review-kind="competency" data-review-id="${esc(comp.id)}" data-review-field="score">
+          ${[0, 1, 2, 3].map((score) => `<option value="${score}" ${it.score === score ? "selected" : ""}>${score} 分</option>`).join("")}
+        </select>
+      </label>
+      <details class="score-evidence-review">
+        <summary>查看／編輯「${esc(comp.name)}」的佐證與理由</summary>
+        <label>履歷佐證（每行一項）<textarea rows="3" data-review-kind="competency" data-review-id="${esc(comp.id)}" data-review-field="evidence">${esc((it.evidence || []).join("\n"))}</textarea></label>
+        <label>判斷理由<textarea rows="3" data-review-kind="competency" data-review-id="${esc(comp.id)}" data-review-field="reason">${esc(it.reason || "")}</textarea></label>
+      </details>
+      <div class="score-review-footer">
+        <span class="review-status" data-review-status="${esc(comp.id)}">${it.human_reviewed ? "已人工確認" : "待人工確認"}</span>
+        <button type="button" class="btn small" data-review-save data-review-kind="competency" data-review-id="${esc(comp.id)}">儲存人工確認</button>
+      </div>
+    </div>`;
   }).join("")}</div></div>`;
 
-  const gaps = `<div class="card"><h2>缺口分析 <span class="muted small">JD 要求但履歷沒證明的項目</span></h2>
-    ${r.gaps.length ? `<ul class="gap-list">${r.gaps.map((g) => `<li>
+  const gaps = `<div class="card"><h2>缺口分析 <span class="muted small">只標記履歷是否提及，不會更改分數</span></h2>
+    ${r.gaps.length ? `<ul class="gap-list">${r.gaps.map((g) => {
+      const comp = m.competencies.find((item) => item.id === g.id);
+      const reviewKind = comp ? "competency" : "knockout";
+      const reviewedItem = comp ? items[g.id] : a.knockouts.find((item) => item.id === g.id);
+      const defaultMentioned = comp ? g.score > 0 : Boolean(String(reviewedItem?.evidence || "").trim());
+      const mentioned = typeof reviewedItem?.human_mentioned === "boolean"
+        ? reviewedItem.human_mentioned : defaultMentioned;
+      return `<li>
       <span class="tag ${g.importance === "必備" || g.importance === "門檻" ? "must" : ""}">${esc(g.importance)}</span>
-      <b>${esc(g.name)}</b><span class="muted small">${esc(g.group)}</span><span>— ${esc(g.issue)}</span></li>`).join("")}</ul>`
+      <b>${esc(g.name)}</b><span class="muted small">${esc(g.group)}</span>
+      <label class="gap-mention"><span>履歷提及狀態</span>
+        <select data-gap-mention data-review-kind="${reviewKind}" data-review-id="${esc(g.id)}">
+          <option value="mentioned" ${mentioned ? "selected" : ""}>提及</option>
+          <option value="not-mentioned" ${mentioned ? "" : "selected"}>未提及</option>
+        </select>
+      </label>
+      </li>`;
+    }).join("")}</ul>`
       : '<div class="empty">沒有明顯缺口。</div>'}
     <div class="row"><button class="btn" id="goto-iv">針對缺口產生面試問題 →</button></div></div>`;
 

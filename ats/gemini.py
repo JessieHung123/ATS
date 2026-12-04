@@ -35,15 +35,22 @@ class AIError(Exception):
 class GeminiClient:
     client: genai.Client
     model: str
+    timeout_ms: int = TIMEOUT_MS
 
 
-def make_client(api_key: str | None = None, model: str | None = None) -> GeminiClient | None:
+def make_client(
+    api_key: str | None = None,
+    model: str | None = None,
+    *,
+    timeout_ms: int = TIMEOUT_MS,
+    attempts: int = ATTEMPTS,
+) -> GeminiClient | None:
     """優先用傳入的 Key，其次是環境變數 GEMINI_API_KEY / GOOGLE_API_KEY；都沒有就回傳 None（改用規則式）。"""
     key = (api_key or "").strip() or env_key()
     if not key:
         return None
-    http_options = types.HttpOptions(timeout=TIMEOUT_MS, retry_options=types.HttpRetryOptions(attempts=ATTEMPTS))
-    return GeminiClient(genai.Client(api_key=key, http_options=http_options), resolve_model(model))
+    http_options = types.HttpOptions(timeout=timeout_ms, retry_options=types.HttpRetryOptions(attempts=attempts))
+    return GeminiClient(genai.Client(api_key=key, http_options=http_options), resolve_model(model), timeout_ms)
 
 
 def resolve_model(model: str | None) -> str:
@@ -69,7 +76,7 @@ def call_json(gc: GeminiClient, system: str, user: str | list[dict], schema: dic
         if "10013" in str(e):
             raise AIError("Gemini 連線被執行環境或防火牆拒絕（Windows 10013），請以允許連網的方式重新啟動 ATS 服務") from e
         if "timeout" in type(e).__name__.lower() or "timed out" in str(e).lower():
-            raise AIError(f"Gemini 超過 {TIMEOUT_MS // 1000} 秒沒有回應（免費版忙碌中），請稍後再試或換更快的模型") from e
+            raise AIError(f"Gemini 超過 {gc.timeout_ms // 1000} 秒沒有回應（免費版忙碌中），請稍後再試或換更快的模型") from e
         raise AIError("連不上 Gemini，請檢查網路或稍後重試") from e
     except GeminiNextGenAPIClientError as e:
         raise AIError(_friendly(getattr(e, "status_code", None), str(e), gc.model)) from e
