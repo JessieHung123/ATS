@@ -39,7 +39,7 @@ def parse_pdf(filename: str, data: bytes) -> ParsedResume:
         if not EMAIL_RE.search(text):
             warnings.append("找不到 Email")
         if not PHONE_RE.search(text):
-            warnings.append("找不到電話號碼")
+            warnings.append("找不到電話號碼（非必要欄位，不影響履歷整理）")
         if pages > 3:
             warnings.append(f"履歷長達 {pages} 頁，建議精簡至 1–2 頁")
     return ParsedResume(filename, text, pages, warnings)

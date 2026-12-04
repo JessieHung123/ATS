@@ -20,7 +20,10 @@
     <details class="settings">
       <summary>設定</summary>
       <div class="settings-panel">
-        <p class="muted small">API Key 由伺服器環境變數 GEMINI_API_KEY 或 GOOGLE_API_KEY 提供。</p>
+        <label>Gemini API Key
+          <input id="api-key-input" type="password" autocomplete="off" placeholder="貼上 Google AI Studio 的 API Key">
+        </label>
+        <p class="muted small">金鑰只儲存在此瀏覽器；留白時改用伺服器環境變數 GEMINI_API_KEY 或 GOOGLE_API_KEY。</p>
         <label>Gemini 模型
           <select id="model-select"><option value="">（載入中…）</option></select>
         </label>

@@ -89,6 +89,7 @@ PRESETS = {
 get_client = make_client  # get_client(api_key, model)
 
 AI_ERRORS = (ai.AIError, ValueError, KeyError, TypeError, AttributeError)
+RESUME_AI_TIMEOUT_MS = 60_000
 
 
 # ---------------- 資料模型 ----------------
@@ -191,8 +192,8 @@ def autofill_job(req: JobRequest, x_model: str | None = Header(default=None)):
 
 @app.get("/api/status")
 def status(x_api_key: str | None = Header(default=None), x_model: str | None = Header(default=None)):
-    return {"ai_available": get_client(model=x_model) is not None, "model": resolve_model(x_model), "models": MODELS,
-            "env_key": bool(env_key())}
+    return {"ai_available": get_client(x_api_key, x_model) is not None, "model": resolve_model(x_model), "models": MODELS,
+            "browser_key": bool(x_api_key), "env_key": bool(env_key())}
 
 
 @app.get("/api/samples")
@@ -261,8 +262,13 @@ async def parse_resume(
                 warnings.append("AI 未整理出結構化資訊")
         except AI_ERRORS as e:
             warnings.append(f"AI 履歷整理失敗：{e}")
+            if text.strip():
+                extracted_text = f"【AI 暫時無法整理，以下保留履歷原文供人工確認】\n{text}"
+                warnings.append("已保留可讀取的履歷原文，可先繼續後續評分")
     elif use_ai and not client:
         warnings.append("未設定 API Key，無法整理履歷")
+        if text.strip():
+            extracted_text = f"【尚未由 AI 整理，以下保留履歷原文供人工確認】\n{text}"
 
     return {
         "text": text,
@@ -288,28 +294,22 @@ def analyze_resume(req: AnalyzeRequest, x_api_key: str | None = Header(default=N
     detector["experience_duration"] = format_work_experience(experience_months)
     detector["work_analysis_version"] = 2
     scoring_sentences = [classify(sentence) for sentence in split_sentences(req.resume)]
-    client = get_client(x_api_key, x_model) if req.use_ai else None
+    client = get_client(x_api_key, x_model, timeout_ms=RESUME_AI_TIMEOUT_MS, attempts=1) if req.use_ai else None
     warning = None
     sentence_warning = None
     sentence_source = "rule"
     scored = None
+    work_sentences = [sentence["text"] for sentence in detector["sentences"]]
     if client:
         try:
-            scored = ai.score_resume(client, req.jd, req.matrix, req.resume)
-        except AI_ERRORS as e:
-            warning = f"AI 評分失敗，改用規則式：{e}"
-        if detector["work_section_found"] and detector["sentences"]:
-            try:
-                evaluations = ai.analyze_work_experience(
-                    client,
-                    [sentence["text"] for sentence in detector["sentences"]],
-                )
-                if apply_ai_classifications(detector, evaluations):
+            scored = ai.score_resume(client, req.jd, req.matrix, req.resume, work_sentences)
+            if detector["work_section_found"] and work_sentences:
+                if apply_ai_classifications(detector, scored.get("experience_evaluations") or []):
                     sentence_source = "ai"
                 else:
                     sentence_warning = "AI 未回傳有效的句子分類，改用規則式分析"
-            except AI_ERRORS as e:
-                sentence_warning = f"AI 工作經歷分析失敗，改用規則式：{e}"
+        except AI_ERRORS as e:
+            warning = f"AI 評分失敗，改用規則式：{e}"
     elif req.use_ai:
         sentence_warning = "未設定 API Key，工作經歷句子使用規則式分析"
 

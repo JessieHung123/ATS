@@ -1,6 +1,7 @@
 """以本機 Edge headless 驗證原生 JS 流程；先在 8000 埠啟動 FastAPI。"""
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -47,7 +48,38 @@ try:
           const wait = async (fn) => { for(let i=0;i<100;i++){if(fn())return; await new Promise(r=>setTimeout(r,100));} throw Error('UI timeout'); };
           const input = (el,value) => { el.value=value; el.dispatchEvent(new Event('input',{bubbles:true})); };
           await wait(()=>samples.jobs.length);
-          assert(!document.querySelector('#api-key'),'不應在瀏覽器輸入金鑰');
+          const apiKeyInput=document.querySelector('#api-key-input');
+          assert(apiKeyInput && apiKeyInput.type==='password','缺少遮罩的 API Key 設定欄位');
+          apiKeyInput.value='test-key';
+          document.querySelector('#save-key').click();
+          await wait(()=>localStorage.getItem('ats-gemini-api-key')==='test-key' &&
+            document.querySelector('#ai-status').textContent.includes('此瀏覽器已設定 API Key'));
+          await wait(()=>aiAvailable);
+          const originalFetchForParse=window.fetch.bind(window);
+          let parseApiKey='';
+          window.fetch=(url,options={})=>{
+            if(String(url).includes('/api/resume/parse')){
+              parseApiKey=options.headers['X-API-Key'];
+              return Promise.resolve(new Response(JSON.stringify({
+                source:'rule',candidate_name:'',extracted_text:'【AI 暫時無法整理】\\n履歷原文',
+                warnings:['找不到電話號碼（非必要欄位）','已保留可讀取的履歷原文']
+              }),{headers:{'Content-Type':'application/json'}}));
+            }
+            return originalFetchForParse(url,options);
+          };
+          document.querySelector('#use-ai').checked=true;
+          const upload=new DataTransfer();
+          upload.items.add(new File(['履歷原文'],'resume-no-phone.txt',{type:'text/plain'}));
+          document.querySelector('#r-file').files=upload.files;
+          document.querySelector('#r-file').dispatchEvent(new Event('change',{bubbles:true}));
+          await wait(()=>state.uploadedResumes.some(resume=>resume.source==='rule'));
+          assert(parseApiKey==='test-key','履歷整理請求未帶入瀏覽器 API Key');
+          assert(document.querySelector('#uploaded-resumes').textContent.includes('原文備援'),'AI 失敗時沒有保留履歷原文');
+          window.fetch=originalFetchForParse;
+          apiKeyInput.value='';
+          document.querySelector('#save-key').click();
+          await wait(()=>!localStorage.getItem('ats-gemini-api-key') &&
+            document.querySelector('#ai-status').textContent.includes('未設定 API Key'));
           document.querySelector('#use-ai').checked=false;
           input(document.querySelector('#f-title'),'資料分析師');
           document.querySelector('#btn-job-suggest').click();
@@ -80,14 +112,54 @@ try:
           document.querySelector(`[data-del="${addedCompetency.id}"]`).click();
           assert(state.matrix.competencies.length===competencyCount,'職能新增或刪除失敗');
           showTab('m3');
-          const transfer = new DataTransfer();
-          transfer.items.add(new File(['使用 SQL 整理報表，提升效率 30%。'],'fictional-resume.txt',{type:'text/plain'}));
-          document.querySelector('#r-file').files=transfer.files;
-          document.querySelector('#r-file').dispatchEvent(new Event('change',{bubbles:true}));
-          await wait(()=>document.querySelector('#r-text').value.includes('SQL'));
+          input(document.querySelector('#r-name'),'fictional-resume');
+          input(document.querySelector('#r-text'),'使用 SQL 整理報表，提升效率 30%。');
           document.querySelector('#btn-analyze').click();
           await wait(()=>state.candidates.some(c=>c.result));
           assert(document.querySelector('#ranking').textContent.includes('fictional-resume'),'履歷評分未顯示');
+          assert(document.querySelector('#r-text').value.includes('SQL'),'分析後履歷內容被清空');
+          const reviewScore=document.querySelector('#detail [data-review-kind="competency"][data-review-field="score"]');
+          assert(reviewScore,'職能得分缺少人工編輯欄位');
+          const reviewedId=reviewScore.dataset.reviewId;
+          const reviewCard=reviewScore.closest('.score-card');
+          const reviewedCompetency=state.matrix.competencies.find(comp=>comp.id===reviewedId);
+          assert(reviewCard.querySelector('.head b').textContent.trim()===reviewedCompetency.name,
+            '人工評分欄位未顯示所屬職能名稱');
+          assert(reviewCard.querySelector('[data-review-status]').textContent.includes('待人工確認'),
+            '職能卡未顯示待確認狀態');
+          reviewScore.value='2';
+          document.querySelector(`#detail [data-review-save][data-review-id="${reviewedId}"]`).click();
+          await wait(()=>state.candidates[0].analysis.items.find(item=>item.id===reviewedId).score===2 &&
+            document.querySelector('#detail [data-review-kind="competency"][data-review-field="score"]').value==='2');
+          await wait(()=>Array.from(document.querySelectorAll('#detail [data-review-status]'))
+            .some(status=>status.dataset.reviewStatus===reviewedId && status.textContent.includes('已人工確認')));
+          assert(document.querySelectorAll('#detail [data-review-status]').length===state.matrix.competencies.length &&
+            Array.from(document.querySelectorAll('#detail [data-review-status]'))
+              .find(status=>status.dataset.reviewStatus===reviewedId).textContent.includes('已人工確認'),
+            '儲存後未標記職能為已人工確認');
+          let mentionField=document.querySelector('#detail .gap-list [data-gap-mention]');
+          if(!mentionField){
+            document.querySelector(`[data-review-kind="competency"][data-review-field="score"][data-review-id="${reviewedId}"]`).value='0';
+            document.querySelector(`#detail [data-review-save][data-review-id="${reviewedId}"]`).click();
+            await wait(()=>document.querySelector('#detail .gap-list [data-gap-mention]'));
+            mentionField=document.querySelector('#detail .gap-list [data-gap-mention]');
+          }
+          assert(mentionField,'缺口分析缺少提及狀態編輯');
+          assert(!document.querySelector('#detail .gap-list [data-review-field="score"]'),
+            '缺口分析不應出現評分欄位');
+          const scoresBeforeMention=JSON.stringify(state.candidates[0].analysis.items.map(item=>item.score));
+          const totalBeforeMention=state.candidates[0].result.total;
+          mentionField.value='mentioned';
+          mentionField.dispatchEvent(new Event('change',{bubbles:true}));
+          await wait(()=>{
+            const record=(mentionField.dataset.reviewKind==='knockout'
+              ? state.candidates[0].analysis.knockouts : state.candidates[0].analysis.items)
+              .find(item=>item.id===mentionField.dataset.reviewId);
+            return record && record.human_mentioned===true;
+          });
+          assert(JSON.stringify(state.candidates[0].analysis.items.map(item=>item.score))===scoresBeforeMention &&
+            state.candidates[0].result.total===totalBeforeMention,
+            '更改提及狀態不可改變職能分數或總分');
           showTab('m2');
           const moduleOneText = document.querySelector('#m1').textContent;
           const moduleTwoText = document.querySelector('#m2').textContent;
@@ -168,3 +240,4 @@ try:
 finally:
     process.terminate()
     process.wait(timeout=20)
+    shutil.rmtree(profile)
